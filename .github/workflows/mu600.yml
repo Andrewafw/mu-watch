@@ -1,0 +1,66 @@
+name: MU watch
+
+"on":
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "watch or test"
+        type: choice
+        options: [watch, test]
+        default: watch
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: mu-watch-${{ github.event.inputs.mode == 'test' && 'test' || 'watch' }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: github.event.inputs.mode != 'test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Watch
+        id: watch
+        env:
+          MU_WEBHOOK_URL: ${{ secrets.MU_WEBHOOK_URL }}
+          MU_WEBHOOK_AUTH: ${{ secrets.MU_WEBHOOK_AUTH }}
+        run: |
+          set +e
+          python3 mu600_watch.py --loop --state /tmp/mu600.json --interval 30 --max-minutes 330 --max-lookback-min 90
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+      - name: Switch off after trigger
+        if: always() && steps.watch.outputs.code == '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable mu600.yml -R "$GITHUB_REPOSITORY"
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w mu600.yml --json databaseId,status -q '.[] | select(.status!="completed") | .databaseId'); do
+            [ "$id" != "$GITHUB_RUN_ID" ] && gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+          done
+      - name: Start next watch
+        if: (success() || failure()) && steps.watch.outputs.code != '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "${{ steps.watch.outputs.code }}" = "0" ] || sleep 60
+          gh workflow run mu600.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=watch
+  test:
+    if: github.event.inputs.mode == 'test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check price feed
+        run: python3 mu600_watch.py --once --dry-run --state /tmp/t.json
+      - name: Send harmless test webhook
+        env:
+          MU_WEBHOOK_URL: ${{ secrets.MU_WEBHOOK_URL }}
+          MU_WEBHOOK_AUTH: ${{ secrets.MU_WEBHOOK_AUTH }}
+        run: python3 mu600_watch.py --test-webhook
